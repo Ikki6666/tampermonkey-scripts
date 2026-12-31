@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trendshift 中文翻译
 // @namespace    https://trendshift.io/
-// @version      1.1.2
+// @version      1.1.3
 // @description  将 Trendshift 常用功能界面翻译为中文，支持可选的项目简介双语翻译（保留仓库名、原文与用户内容）。
 // @match        https://trendshift.io/*
 // @homepageURL  https://github.com/Ikki6666/tampermonkey-scripts
@@ -1041,6 +1041,7 @@
   const LLM_BASE_KEY = 'trendshift-zh-llm-base';
   const LLM_MODEL_KEY = 'trendshift-zh-llm-model';
   const LLM_API_KEY = 'trendshift-zh-llm-key';
+  const LLM_THINKING_KEY = 'trendshift-zh-llm-thinking';
   const DESC_CARD_SELECTOR = 'p.text-muted-foreground.text-sm.leading-5';
 
   function descGmGet(key, defVal) {
@@ -1077,6 +1078,7 @@
 
   let descEnabled = descGmGet(DESC_ENABLED_KEY, false) === true;
   let descEngine = descGmGet(DESC_ENGINE_KEY, 'gtx') === 'llm' ? 'llm' : 'gtx';
+  let descThinking = descGmGet(LLM_THINKING_KEY, true) !== false;
 
   function hashDesc(str) {
     let h1 = 0x811c9dc5;
@@ -1181,6 +1183,12 @@
       short = '网络连接/CORS 失败（点击重试）';
     }
     return { short, detail };
+  }
+
+  function descThinkingParams(thinkOn) {
+    return thinkOn
+      ? { thinking: { type: 'enabled' } }
+      : { thinking: { type: 'disabled' }, chat_template_kwargs: { enable_thinking: false } };
   }
 
   // IndexedDB 译文缓存 + 内存热缓存（避开 GM_setValue 单键容量限制）
@@ -1350,12 +1358,12 @@
     throw lastErr || new Error('gtx failed');
   }
 
-  async function translateBatchWithLlm(texts) {
+  async function translateBatchWithLlm(texts, thinkOn) {
     const url = normalizeChatUrl(descGmGet(LLM_BASE_KEY, ''));
     const model = (descGmGet(LLM_MODEL_KEY, '') || 'deepseek-chat').trim();
     const apiKey = descGmGet(LLM_API_KEY, '') || '';
     if (!url || !apiKey) throw new Error('LLM_NOT_CONFIGURED');
-    const body = JSON.stringify({
+    const payload = {
       model,
       temperature: 0.2,
       messages: [
@@ -1365,7 +1373,9 @@
         },
         { role: 'user', content: JSON.stringify(texts) },
       ],
-    });
+    };
+    Object.assign(payload, descThinkingParams(thinkOn));
+    const body = JSON.stringify(payload);
     const r = await descHttp({
       method: 'POST',
       url,
@@ -1407,9 +1417,9 @@
   const descLlmQueue = [];
   let descLlmActive = 0;
   let descLlmTimer = null;
-  function scheduleLlmText(text) {
+  function scheduleLlmText(text, thinkOn) {
     return new Promise((resolve, reject) => {
-      descLlmQueue.push({ text, resolve, reject });
+      descLlmQueue.push({ text, thinkOn: Boolean(thinkOn), resolve, reject });
       if (descLlmQueue.length >= 12) {
         if (descLlmTimer) {
           clearTimeout(descLlmTimer);
@@ -1435,17 +1445,21 @@
       }
       return;
     }
+    const firstThinkOn = descLlmQueue[0].thinkOn;
     const batch = [];
     let chars = 0;
-    while (descLlmQueue.length && batch.length < 12) {
-      const next = descLlmQueue[0];
-      if (batch.length > 0 && chars + next.text.length > 6000) break;
-      descLlmQueue.shift();
+    for (let i = 0; i < descLlmQueue.length && batch.length < 12;) {
+      const next = descLlmQueue[i];
+      if (next.thinkOn !== firstThinkOn || (batch.length > 0 && chars + next.text.length > 6000)) {
+        i += 1;
+        continue;
+      }
+      descLlmQueue.splice(i, 1);
       batch.push(next);
       chars += next.text.length;
     }
     descLlmActive += 1;
-    translateBatchWithLlm(batch.map((b) => b.text))
+    translateBatchWithLlm(batch.map((b) => b.text), firstThinkOn)
       .then((arr) => {
         for (let i = 0; i < batch.length; i++) {
           const v = arr[i];
@@ -1462,14 +1476,14 @@
   }
 
   const descInflight = new Map();
-  function getDescTranslation(source, mode) {
+  function getDescTranslation(source, mode, thinkOn) {
     const model = (descGmGet(LLM_MODEL_KEY, '') || 'deepseek-chat').trim();
-    const tag = mode === 'llm' ? ('llm:' + model) : 'gtx';
+    const tag = mode === 'llm' ? ('llm:' + model + (thinkOn ? ':think' : ':nothink')) : 'gtx';
     const cacheKey = tag + ':' + hashDesc(source);
     if (descInflight.has(cacheKey)) return descInflight.get(cacheKey);
     const base = descCacheGet(cacheKey).then((cached) => {
       if (cached) return cached;
-      return mode === 'llm' ? scheduleLlmText(source) : scheduleGtxText(source);
+      return mode === 'llm' ? scheduleLlmText(source, thinkOn) : scheduleGtxText(source);
     }).then((text) => {
       if (text) descCachePut(cacheKey, text);
       return text;
@@ -1579,9 +1593,10 @@
     entry.reqSeq = (entry.reqSeq || 0) + 1;
     const seq = entry.reqSeq;
     const mode = descEngine;
+    const thinkOn = descThinking;
     setDescEntryStatus(entry, 'loading', '翻译中…');
 
-    getDescTranslation(source, mode).then((text) => {
+    getDescTranslation(source, mode, thinkOn).then((text) => {
       if (!descEnabled || !entry.p.isConnected || seq !== entry.reqSeq) return;
       setDescEntryStatus(entry, 'done', text);
     }).catch((err) => {
@@ -1759,6 +1774,15 @@
     showDescNotice(next === 'llm' ? '简介引擎已切换为大模型 API' : '简介引擎已切换为免费接口');
   }
 
+  function switchDescThinking() {
+    descThinking = !descThinking;
+    descGmSet(LLM_THINKING_KEY, descThinking);
+    if (descEngine === 'llm') resetLoadedDescEntries();
+    registerAllMenus();
+    const tip = descThinking ? '思考模式已开启（先推理再翻译）' : '思考模式已关闭（直接输出译文，速度更快）';
+    showDescNotice(descEngine === 'llm' ? tip : tip + '｜仅大模型引擎生效');
+  }
+
   let menuCommandIds = [];
   let fallbackMenusDone = false;
   function registerAllMenus() {
@@ -1788,6 +1812,7 @@
     add('切换 Trendshift 中文 / 英文界面', () => setEnabled(!enabled));
     add(descEnabled ? '简介双语翻译：已开启（点击关闭）' : '简介双语翻译：已关闭（点击开启）', () => setDescEnabled(!descEnabled));
     add(descEngine === 'llm' ? '简介引擎：大模型 API（点击切换为免费接口）' : '简介引擎：免费接口（点击切换为大模型）', switchDescEngine);
+    add(descThinking ? '思考模式：已开启（点击关闭）' : '思考模式：已关闭（点击开启）', switchDescThinking);
     add('设置大模型 API（Base URL / Model / Key）', promptDescLlmConfig);
   }
 
