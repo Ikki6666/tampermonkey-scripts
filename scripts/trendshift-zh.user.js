@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Trendshift 中文翻译
 // @namespace    https://trendshift.io/
-// @version      1.0.1
-// @description  将 Trendshift 常用功能界面翻译为中文（导航、榜单、搜索、筛选、弹窗、图表、话题、登录、Signal 等），保留仓库名、项目简介与用户内容原文。
+// @version      1.1.0
+// @description  将 Trendshift 常用功能界面翻译为中文，支持可选的项目简介双语翻译（保留仓库名、原文与用户内容）。
 // @match        https://trendshift.io/*
 // @homepageURL  https://github.com/Ikki6666/tampermonkey-scripts
 // @updateURL    https://raw.githubusercontent.com/Ikki6666/tampermonkey-scripts/main/scripts/trendshift-zh.user.js
@@ -11,6 +11,9 @@
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_registerMenuCommand
+// @grant        GM_unregisterMenuCommand
+// @grant        GM_xmlhttpRequest
+// @connect      translate.googleapis.com
 // @noframes
 // ==/UserScript==
 
@@ -24,7 +27,7 @@
   ]);
   const TEXT_ATTRS = ['placeholder', 'aria-label', 'title', 'alt'];
   const ATTR_SELECTOR = '[placeholder],[aria-label],[title],[alt],input[type="button"],input[type="submit"],input[type="reset"]';
-  const SKIP_SELECTOR = 'script,style,noscript,svg,code,pre,kbd,samp,textarea,template,iframe,[contenteditable="true"],[contenteditable=""]';
+  const SKIP_SELECTOR = 'script,style,noscript,svg,code,pre,kbd,samp,textarea,template,iframe,[contenteditable="true"],[contenteditable=""],[data-tszh-desc],[data-tszh-notice]';
 
   function norm(value) {
     return String(value || '').replace(/[‘’]/g, "'").replace(/\s+/g, ' ').trim();
@@ -665,6 +668,10 @@
     ['Trendshift — GitHub trending repositories & open-source insights', 'Trendshift — GitHub 趋势仓库与开源洞察'],
     ['Connectors', '连接器'],
     ['Skills', '技能'],
+    ['Repository Details', '仓库详情'],
+    ['last commit', '最近提交'],
+    ['last user commit', '最近人工提交'],
+    ['created', '创建于'],
   ].map(([k, v]) => [norm(k), v]));
 
   const PERIOD_ADJ_ZH = { daily: '每日', weekly: '每周', monthly: '每月', yearly: '每年' };
@@ -836,6 +843,21 @@
 
     // 相对时间与计数
     [/^over the past (\d+) days$/, (m) => `过去 ${m[1]} 天`],
+    [/^(last user commit|last commit|created) ((?:about|less than|over|almost) .+ ago|\d+ .+ ago)$/, (m, ctx, depth) => {
+      const label = { 'last user commit': '最近人工提交', 'last commit': '最近提交', 'created': '创建于' }[m[1]];
+      const rest = translateCore(m[2], ctx, depth + 1) || m[2];
+      return `${label} ${rest}`;
+    }],
+    [/^less than a minute ago$/, () => '不到 1 分钟前'],
+    [/^about (\d+|a|an) (minute|minutes|min|hour|hours|day|days|week|weeks|month|months|year|years) ago$/, (m) => {
+      const n = m[1] === 'a' || m[1] === 'an' ? 1 : Number(m[1]);
+      return `约 ${n} ${TIME_UNIT_ZH[m[2]] || '分钟'}前`;
+    }],
+    [/^(less than|over|almost) (\d+|a|an) (minute|minutes|min|hour|hours|day|days|week|weeks|month|months|year|years) ago$/, (m) => {
+      const n = m[2] === 'a' || m[2] === 'an' ? 1 : Number(m[2]);
+      const prefix = { 'less than': '不到', 'over': '超过', 'almost': '将近' }[m[1]];
+      return `${prefix} ${n} ${TIME_UNIT_ZH[m[3]] || '分钟'}前`;
+    }],
     [/^(\d+) (second|seconds|minute|minutes|min|hour|hours|day|days|week|weeks|month|months|year|years) ago$/, (m) => `${m[1]} ${TIME_UNIT_ZH[m[2]]}前`],
     [/^(\d+) (post|posts)$/, (m) => `${m[1]} 篇`],
     [/^(\d+) topics?$/, (m) => `${m[1]} 个话题`],
@@ -1013,6 +1035,693 @@
     if (zh === '') return '';
     return lead + zh + trail;
   }
+
+  // ===== 可选：项目简介双语翻译（默认关闭） =====
+  const DESC_ENABLED_KEY = 'trendshift-zh-desc-enabled';
+  const DESC_ENGINE_KEY = 'trendshift-zh-desc-engine';
+  const LLM_BASE_KEY = 'trendshift-zh-llm-base';
+  const LLM_MODEL_KEY = 'trendshift-zh-llm-model';
+  const LLM_API_KEY = 'trendshift-zh-llm-key';
+  const DESC_CARD_SELECTOR = 'p.text-muted-foreground.text-sm.leading-5';
+
+  function descGmGet(key, defVal) {
+    if (typeof GM_getValue === 'function') {
+      try {
+        return GM_getValue(key, defVal);
+      } catch (_) {
+        // 回退 localStorage
+      }
+    }
+    try {
+      const raw = localStorage.getItem(key);
+      return raw === null ? defVal : JSON.parse(raw);
+    } catch (_) {
+      return defVal;
+    }
+  }
+
+  function descGmSet(key, val) {
+    if (typeof GM_setValue === 'function') {
+      try {
+        GM_setValue(key, val);
+        return;
+      } catch (_) {
+        // 回退 localStorage
+      }
+    }
+    try {
+      localStorage.setItem(key, JSON.stringify(val));
+    } catch (_) {
+      // 忽略存储异常
+    }
+  }
+
+  let descEnabled = descGmGet(DESC_ENABLED_KEY, false) === true;
+  let descEngine = descGmGet(DESC_ENGINE_KEY, 'gtx') === 'llm' ? 'llm' : 'gtx';
+
+  function hashDesc(str) {
+    let h1 = 0x811c9dc5;
+    let h2 = 0x01000193;
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      h1 = Math.imul(h1 ^ c, 16777619);
+      h2 = Math.imul(h2 ^ (c + i), 2246822519);
+    }
+    return str.length.toString(36) + '-' + (h1 >>> 0).toString(36) + (h2 >>> 0).toString(36);
+  }
+
+  function shouldTranslateDesc(text) {
+    const s = norm(text);
+    if (s.length < 3 || s.length > 1000) return false;
+    if (/^https?:\/\/\S+$/i.test(s) || /^\S+\/\S+$/.test(s)) return false;
+    const cjk = (s.match(/[\u3400-\u9fff]/g) || []).length;
+    const latin = (s.match(/[A-Za-z]/g) || []).length;
+    if (cjk >= 3 && cjk >= latin * 0.6) return false;
+    return /[A-Za-z\u3400-\u9fff]/.test(s);
+  }
+
+  function parseGoogleGtx(responseText) {
+    const data = JSON.parse(responseText);
+    if (!Array.isArray(data) || !Array.isArray(data[0])) throw new Error('invalid gtx response');
+    const out = data[0]
+      .map((seg) => (Array.isArray(seg) && typeof seg[0] === 'string' ? seg[0] : ''))
+      .join('')
+      .trim();
+    if (!out) throw new Error('empty gtx translation');
+    return out;
+  }
+
+  function parseLlmContent(content) {
+    let s = String(content || '').trim();
+    if (!s) throw new Error('empty llm content');
+    s = s.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/i, '').trim();
+    if (!s.startsWith('[')) {
+      const a = s.indexOf('[');
+      const b = s.lastIndexOf(']');
+      if (a >= 0 && b > a) s = s.slice(a, b + 1);
+    }
+    const arr = JSON.parse(s);
+    if (!Array.isArray(arr)) throw new Error('llm content is not array');
+    return arr.map((x) => (typeof x === 'string' ? x.trim() : ''));
+  }
+
+  function normalizeChatUrl(base) {
+    let u = String(base || '').trim().replace(/\/+$/, '');
+    if (!u) return '';
+    if (!/\/chat\/completions$/.test(u)) u += '/chat/completions';
+    return u;
+  }
+
+  // IndexedDB 译文缓存 + 内存热缓存（避开 GM_setValue 单键容量限制）
+  const descMemCache = new Map();
+  let descDbPromise = null;
+  function descOpenDb() {
+    if (descDbPromise) return descDbPromise;
+    descDbPromise = new Promise((resolve, reject) => {
+      try {
+        if (typeof indexedDB === 'undefined') {
+          reject(new Error('no indexedDB'));
+          return;
+        }
+        const req = indexedDB.open('trendshift-zh-desc-cache', 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains('kv')) db.createObjectStore('kv');
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error || new Error('idb open failed'));
+      } catch (e) {
+        reject(e);
+      }
+    }).catch((e) => {
+      descDbPromise = null;
+      throw e;
+    });
+    return descDbPromise;
+  }
+
+  function descCacheGet(key) {
+    if (descMemCache.has(key)) return Promise.resolve(descMemCache.get(key));
+    return descOpenDb().then((db) => new Promise((resolve, reject) => {
+      try {
+        const req = db.transaction('kv', 'readonly').objectStore('kv').get(key);
+        req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
+        req.onerror = () => reject(req.error || new Error('idb get failed'));
+      } catch (e) {
+        reject(e);
+      }
+    })).then((val) => {
+      if (typeof val === 'string' && val) {
+        if (descMemCache.size >= 3000) descMemCache.delete(descMemCache.keys().next().value);
+        descMemCache.set(key, val);
+        return val;
+      }
+      return null;
+    }).catch(() => null);
+  }
+
+  function descCachePut(key, val) {
+    if (!val) return;
+    if (descMemCache.size >= 3000) descMemCache.delete(descMemCache.keys().next().value);
+    descMemCache.set(key, val);
+    descOpenDb().then((db) => new Promise((resolve, reject) => {
+      try {
+        const tx = db.transaction('kv', 'readwrite');
+        tx.objectStore('kv').put(val, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error('idb put failed'));
+      } catch (e) {
+        reject(e);
+      }
+    })).catch(() => {});
+  }
+
+  const descActiveHttp = new Set();
+  function descAbortAllHttp() {
+    for (const rec of Array.from(descActiveHttp)) {
+      try {
+        rec.abort();
+      } catch (_) {
+        // 忽略中止异常
+      }
+    }
+  }
+
+  function descHttp(opts) {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let timer = null;
+      let handle = null;
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      const rec = {
+        abort: () => {
+          try {
+            if (handle && typeof handle.abort === 'function') handle.abort();
+            if (controller) controller.abort();
+          } catch (_) {
+            // 忽略中止异常
+          }
+          finish(reject, new Error('aborted'));
+        },
+      };
+      const finish = (fn, arg) => {
+        if (settled) return;
+        settled = true;
+        if (timer) clearTimeout(timer);
+        descActiveHttp.delete(rec);
+        fn(arg);
+      };
+      descActiveHttp.add(rec);
+
+      if (typeof GM_xmlhttpRequest === 'function') {
+        try {
+          handle = GM_xmlhttpRequest({
+            method: opts.method || 'GET',
+            url: opts.url,
+            headers: opts.headers || {},
+            data: opts.data,
+            timeout: opts.timeout || 20000,
+            onload: (r) => finish(resolve, { status: r.status, text: r.responseText || '' }),
+            onerror: () => finish(reject, new Error('network error')),
+            ontimeout: () => finish(reject, new Error('request timeout')),
+          });
+        } catch (e) {
+          finish(reject, e);
+        }
+        return;
+      }
+
+      timer = setTimeout(() => {
+        if (controller) controller.abort();
+      }, opts.timeout || 20000);
+      const fetchOpts = {
+        method: opts.method || 'GET',
+        headers: opts.headers || {},
+      };
+      if (opts.data !== undefined) fetchOpts.body = opts.data;
+      if (controller) fetchOpts.signal = controller.signal;
+      fetch(opts.url, fetchOpts)
+        .then((r) => r.text().then((text) => finish(resolve, { status: r.status, text })), (e) => finish(reject, e))
+        .catch((e) => finish(reject, e));
+    });
+  }
+
+  async function translateWithGtx(text) {
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=' + encodeURIComponent(text);
+        const r = await descHttp({ method: 'GET', url, timeout: 15000 });
+        if (r.status < 200 || r.status >= 300) throw new Error('HTTP ' + r.status);
+        return parseGoogleGtx(r.text);
+      } catch (e) {
+        lastErr = e;
+        if (e && e.message === 'aborted') throw e;
+        if (attempt < 2) await new Promise((res) => setTimeout(res, 1200 * (attempt + 1)));
+      }
+    }
+    throw lastErr || new Error('gtx failed');
+  }
+
+  async function translateBatchWithLlm(texts) {
+    const url = normalizeChatUrl(descGmGet(LLM_BASE_KEY, ''));
+    const model = (descGmGet(LLM_MODEL_KEY, '') || 'deepseek-chat').trim();
+    const apiKey = descGmGet(LLM_API_KEY, '') || '';
+    if (!url || !apiKey) throw new Error('LLM_NOT_CONFIGURED');
+    const body = JSON.stringify({
+      model,
+      temperature: 0.2,
+      messages: [
+        {
+          role: 'system',
+          content: '你是开源项目简介的专业翻译。将用户给出的 JSON 字符串数组中的每条简介翻译为自然、简洁的简体中文。保留品牌、产品名、编程语言、框架、命令、文件格式、URL 等专有名词不译（如 GitHub、LLM、Star、Fork、Godot、MQTT、Python 等）。只返回一个 JSON 字符串数组，元素顺序和数量必须与输入严格一致，不要输出解释或 Markdown 代码块。',
+        },
+        { role: 'user', content: JSON.stringify(texts) },
+      ],
+    });
+    const r = await descHttp({
+      method: 'POST',
+      url,
+      timeout: 45000,
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
+      data: body,
+    });
+    if (r.status < 200 || r.status >= 300) throw new Error('HTTP ' + r.status);
+    const data = JSON.parse(r.text);
+    const content = data && data.choices && data.choices[0] && data.choices[0].message
+      ? data.choices[0].message.content
+      : '';
+    const arr = parseLlmContent(content);
+    if (arr.length !== texts.length) throw new Error('LLM array length mismatch');
+    return arr;
+  }
+
+  const descGtxQueue = [];
+  let descGtxActive = 0;
+  function scheduleGtxText(text) {
+    return new Promise((resolve, reject) => {
+      descGtxQueue.push({ text, resolve, reject });
+      pumpGtxQueue();
+    });
+  }
+  function pumpGtxQueue() {
+    while (descGtxActive < 3 && descGtxQueue.length) {
+      const job = descGtxQueue.shift();
+      descGtxActive += 1;
+      translateWithGtx(job.text)
+        .then(job.resolve, job.reject)
+        .finally(() => {
+          descGtxActive -= 1;
+          pumpGtxQueue();
+        });
+    }
+  }
+
+  const descLlmQueue = [];
+  let descLlmActive = 0;
+  let descLlmTimer = null;
+  function scheduleLlmText(text) {
+    return new Promise((resolve, reject) => {
+      descLlmQueue.push({ text, resolve, reject });
+      if (descLlmQueue.length >= 12) {
+        if (descLlmTimer) {
+          clearTimeout(descLlmTimer);
+          descLlmTimer = null;
+        }
+        flushLlmQueue();
+      } else if (!descLlmTimer) {
+        descLlmTimer = setTimeout(() => {
+          descLlmTimer = null;
+          flushLlmQueue();
+        }, 90);
+      }
+    });
+  }
+  function flushLlmQueue() {
+    if (!descLlmQueue.length) return;
+    if (descLlmActive >= 2) {
+      if (!descLlmTimer) {
+        descLlmTimer = setTimeout(() => {
+          descLlmTimer = null;
+          flushLlmQueue();
+        }, 200);
+      }
+      return;
+    }
+    const batch = [];
+    let chars = 0;
+    while (descLlmQueue.length && batch.length < 12) {
+      const next = descLlmQueue[0];
+      if (batch.length > 0 && chars + next.text.length > 6000) break;
+      descLlmQueue.shift();
+      batch.push(next);
+      chars += next.text.length;
+    }
+    descLlmActive += 1;
+    translateBatchWithLlm(batch.map((b) => b.text))
+      .then((arr) => {
+        for (let i = 0; i < batch.length; i++) {
+          const v = arr[i];
+          if (v) batch[i].resolve(v);
+          else batch[i].reject(new Error('empty llm item'));
+        }
+      }, (err) => {
+        for (const item of batch) item.reject(err);
+      })
+      .finally(() => {
+        descLlmActive -= 1;
+        flushLlmQueue();
+      });
+  }
+
+  const descInflight = new Map();
+  function getDescTranslation(source, mode) {
+    const model = (descGmGet(LLM_MODEL_KEY, '') || 'deepseek-chat').trim();
+    const tag = mode === 'llm' ? ('llm:' + model) : 'gtx';
+    const cacheKey = tag + ':' + hashDesc(source);
+    if (descInflight.has(cacheKey)) return descInflight.get(cacheKey);
+    const base = descCacheGet(cacheKey).then((cached) => {
+      if (cached) return cached;
+      return mode === 'llm' ? scheduleLlmText(source) : scheduleGtxText(source);
+    }).then((text) => {
+      if (text) descCachePut(cacheKey, text);
+      return text;
+    });
+    const wrapped = base.finally(() => {
+      descInflight.delete(cacheKey);
+    });
+    descInflight.set(cacheKey, wrapped);
+    return wrapped;
+  }
+
+  let noticeEl = null;
+  let noticeTimer = null;
+  function showDescNotice(text) {
+    try {
+      if (!noticeEl) {
+        noticeEl = document.createElement('div');
+        noticeEl.setAttribute('data-tszh-notice', '1');
+        noticeEl.style.cssText = 'position:fixed;right:20px;bottom:20px;z-index:2147483000;background:rgba(24,24,27,0.92);color:#fff;padding:8px 14px;border-radius:8px;font-size:13px;line-height:1.4;box-shadow:0 4px 16px rgba(0,0,0,0.18);pointer-events:none;';
+      }
+      noticeEl.textContent = text;
+      const host = document.body || document.documentElement;
+      if (host && noticeEl.parentNode !== host) host.appendChild(noticeEl);
+      if (noticeTimer) clearTimeout(noticeTimer);
+      noticeTimer = setTimeout(() => {
+        if (noticeEl && noticeEl.parentNode) noticeEl.remove();
+        noticeEl = null;
+      }, 2800);
+    } catch (_) {
+      // 提示气泡失败不影响主功能
+    }
+  }
+
+  const descEntries = new Map();
+  let descIO = null;
+  let descDomObserver = null;
+  let descScanTimer = null;
+
+  function queryDescParagraphs() {
+    const set = new Set(document.querySelectorAll(DESC_CARD_SELECTOR));
+    for (const dlg of document.querySelectorAll('[role="dialog"]')) {
+      for (const p of dlg.querySelectorAll('p')) {
+        if (p.classList.contains('max-w-[64ch]')) set.add(p);
+      }
+    }
+    return Array.from(set);
+  }
+
+  function ensureEntryDiv(entry) {
+    const p = entry.p;
+    if (!entry.div) {
+      const div = document.createElement('div');
+      div.setAttribute('data-tszh-desc', '1');
+      div.className = 'tszh-desc-zh';
+      try {
+        const cs = getComputedStyle(p);
+        div.style.fontSize = cs.fontSize || '14px';
+        div.style.color = cs.color || 'inherit';
+      } catch (_) {
+        div.style.fontSize = '14px';
+      }
+      div.style.margin = '0';
+      div.style.lineHeight = '1.5';
+      div.style.borderLeft = '2px solid rgba(124,58,237,0.4)';
+      div.style.paddingLeft = '8px';
+
+      const badge = document.createElement('span');
+      badge.textContent = '译';
+      badge.style.cssText = 'display:inline-block;margin-right:6px;padding:0 4px;border-radius:3px;font-size:10px;font-weight:600;line-height:16px;vertical-align:1px;color:#7c3aed;background:rgba(124,58,237,0.12);';
+      entry.textNode = document.createTextNode('');
+      div.appendChild(badge);
+      div.appendChild(entry.textNode);
+      entry.div = div;
+    }
+    if (p.isConnected && entry.p.nextElementSibling !== entry.div) {
+      p.insertAdjacentElement('afterend', entry.div);
+    }
+    if (!entry.clickBound) {
+      entry.clickBound = true;
+      entry.div.style.cursor = entry.status === 'error' ? 'pointer' : 'default';
+      entry.div.addEventListener('click', () => {
+        if (descEnabled && entry.status === 'error' && entry.p.isConnected) startDescEntry(entry, true);
+      });
+    } else if (entry.div) {
+      entry.div.style.cursor = entry.status === 'error' ? 'pointer' : 'default';
+    }
+  }
+
+  function setDescEntryStatus(entry, status, text) {
+    entry.status = status;
+    ensureEntryDiv(entry);
+    if (entry.div) entry.div.setAttribute('data-status', status);
+    if (entry.textNode) entry.textNode.nodeValue = status === 'loading' ? '翻译中…' : String(text || '');
+  }
+
+  function startDescEntry(entry, force) {
+    if (!descEnabled || !entry.p.isConnected) return;
+    const source = norm(entry.p.textContent);
+    if (!shouldTranslateDesc(source)) return;
+    if (!force && (entry.status === 'loading' || entry.status === 'done') && entry.source === source) return;
+
+    entry.source = source;
+    entry.reqSeq = (entry.reqSeq || 0) + 1;
+    const seq = entry.reqSeq;
+    const mode = descEngine;
+    setDescEntryStatus(entry, 'loading', '翻译中…');
+
+    getDescTranslation(source, mode).then((text) => {
+      if (!descEnabled || !entry.p.isConnected || seq !== entry.reqSeq) return;
+      setDescEntryStatus(entry, 'done', text);
+    }).catch((err) => {
+      if (!descEnabled || !entry.p.isConnected || seq !== entry.reqSeq) return;
+      const msg = err && err.message === 'LLM_NOT_CONFIGURED'
+        ? '未配置大模型 API，请到油猴菜单设置'
+        : '翻译失败，点击重试';
+      setDescEntryStatus(entry, 'error', msg);
+    });
+  }
+
+  function scanDescDom() {
+    if (!descEnabled) return;
+    for (const [p, entry] of Array.from(descEntries)) {
+      if (!p.isConnected) {
+        if (entry.div) entry.div.remove();
+        if (descIO) descIO.unobserve(p);
+        descEntries.delete(p);
+        continue;
+      }
+      if (entry.div && entry.div.isConnected && p.nextElementSibling !== entry.div) {
+        p.insertAdjacentElement('afterend', entry.div);
+      }
+      const curSrc = norm(p.textContent);
+      if (entry.status !== 'idle' && curSrc !== entry.source) {
+        entry.status = 'idle';
+        entry.source = curSrc;
+        entry.reqSeq = (entry.reqSeq || 0) + 1;
+        if (entry.div) {
+          entry.div.remove();
+          entry.div = null;
+          entry.textNode = null;
+        }
+        if (descIO) {
+          descIO.unobserve(p);
+          descIO.observe(p);
+        } else {
+          startDescEntry(entry, true);
+        }
+      }
+    }
+
+    for (const p of queryDescParagraphs()) {
+      if (!shouldTranslateDesc(p.textContent)) continue;
+      if (!descEntries.has(p)) {
+        const entry = { p, div: null, textNode: null, source: norm(p.textContent), status: 'idle', clickBound: false, reqSeq: 0 };
+        descEntries.set(p, entry);
+        if (descIO) descIO.observe(p);
+        else startDescEntry(entry, false);
+      }
+    }
+  }
+
+  function scheduleDescScan() {
+    if (!descEnabled || descScanTimer) return;
+    descScanTimer = setTimeout(() => {
+      descScanTimer = null;
+      scanDescDom();
+    }, 60);
+  }
+
+  function resetLoadedDescEntries() {
+    if (!descEnabled) return;
+    for (const entry of descEntries.values()) {
+      entry.reqSeq = (entry.reqSeq || 0) + 1;
+      entry.status = 'idle';
+      if (entry.div) {
+        entry.div.remove();
+        entry.div = null;
+        entry.textNode = null;
+      }
+      if (descIO) {
+        descIO.unobserve(entry.p);
+        descIO.observe(entry.p);
+      } else if (entry.p.isConnected) {
+        startDescEntry(entry, true);
+      }
+    }
+  }
+
+  function setDescEnabled(next) {
+    descEnabled = Boolean(next);
+    descGmSet(DESC_ENABLED_KEY, descEnabled);
+    if (descEnabled) {
+      if (!descIO && typeof IntersectionObserver === 'function') {
+        descIO = new IntersectionObserver((entries) => {
+          if (!descEnabled) return;
+          for (const e of entries) {
+            if (e.isIntersecting) {
+              const entry = descEntries.get(e.target);
+              if (entry) startDescEntry(entry, false);
+            }
+          }
+        }, { rootMargin: '120px 0px' });
+      }
+      if (!descDomObserver && typeof MutationObserver === 'function') {
+        descDomObserver = new MutationObserver((mutations) => {
+          for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
+            const host = m.target && m.target.nodeType === 1 ? m.target : (m.target ? m.target.parentElement : null);
+            if (closest(host, '[data-tszh-desc],[data-tszh-notice]')) continue;
+            scheduleDescScan();
+            break;
+          }
+        });
+        descDomObserver.observe(document, { childList: true, characterData: true, subtree: true });
+      }
+      scanDescDom();
+      showDescNotice('项目简介双语翻译已开启（翻译视口内简介）');
+    } else {
+      if (descDomObserver) descDomObserver.disconnect();
+      if (descIO) descIO.disconnect();
+      if (descScanTimer) {
+        clearTimeout(descScanTimer);
+        descScanTimer = null;
+      }
+      if (descLlmTimer) {
+        clearTimeout(descLlmTimer);
+        descLlmTimer = null;
+      }
+      while (descGtxQueue.length) descGtxQueue.shift().reject(new Error('aborted'));
+      while (descLlmQueue.length) descLlmQueue.shift().reject(new Error('aborted'));
+      descAbortAllHttp();
+      for (const el of document.querySelectorAll('[data-tszh-desc]')) el.remove();
+      descEntries.clear();
+      showDescNotice('项目简介双语翻译已关闭');
+    }
+    registerAllMenus();
+  }
+
+  function promptDescLlmConfig() {
+    const promptFn = (typeof window !== 'undefined' && typeof window.prompt === 'function')
+      ? window.prompt.bind(window)
+      : (typeof prompt === 'function' ? prompt : null);
+    if (!promptFn) {
+      showDescNotice('当前环境不支持弹窗输入配置');
+      return false;
+    }
+    const base = promptFn('大模型 Base URL（OpenAI 兼容接口，例如 https://api.deepseek.com/v1）', descGmGet(LLM_BASE_KEY, '') || 'https://api.deepseek.com/v1');
+    if (base === null) return false;
+    const model = promptFn('模型名称（例如 deepseek-chat）', descGmGet(LLM_MODEL_KEY, '') || 'deepseek-chat');
+    if (model === null) return false;
+    const key = promptFn('API Key（仅保存在油猴扩展存储中，不写入网页存储）', descGmGet(LLM_API_KEY, '') || '');
+    if (key === null) return false;
+
+    const b = String(base).trim();
+    const m = String(model).trim();
+    const k = String(key).trim();
+    if (!b || !m || !k) {
+      showDescNotice('未保存：Base URL、Model、API Key 均不能为空');
+      return false;
+    }
+    descGmSet(LLM_BASE_KEY, b);
+    descGmSet(LLM_MODEL_KEY, m);
+    descGmSet(LLM_API_KEY, k);
+    resetLoadedDescEntries();
+    registerAllMenus();
+    showDescNotice('大模型 API 配置已保存');
+    return true;
+  }
+
+  function switchDescEngine() {
+    const next = descEngine === 'llm' ? 'gtx' : 'llm';
+    if (next === 'llm' && !descGmGet(LLM_API_KEY, '')) {
+      if (!promptDescLlmConfig()) {
+        showDescNotice('未完成大模型配置，仍使用免费接口');
+        registerAllMenus();
+        return;
+      }
+    }
+    descEngine = next;
+    descGmSet(DESC_ENGINE_KEY, next);
+    resetLoadedDescEntries();
+    registerAllMenus();
+    showDescNotice(next === 'llm' ? '简介引擎已切换为大模型 API' : '简介引擎已切换为免费接口');
+  }
+
+  let menuCommandIds = [];
+  let fallbackMenusDone = false;
+  function registerAllMenus() {
+    if (typeof GM_registerMenuCommand !== 'function') return;
+    const canRefresh = typeof GM_unregisterMenuCommand === 'function';
+    if (!canRefresh && fallbackMenusDone) return;
+    if (canRefresh) {
+      for (const id of menuCommandIds) {
+        try {
+          GM_unregisterMenuCommand(id);
+        } catch (_) {
+          // 忽略注销异常
+        }
+      }
+      menuCommandIds = [];
+    } else {
+      fallbackMenusDone = true;
+    }
+
+    const add = (label, fn) => {
+      try {
+        menuCommandIds.push(GM_registerMenuCommand(label, fn));
+      } catch (_) {
+        // 不支持菜单命令时仍默认工作
+      }
+    };
+    add('切换 Trendshift 中文 / 英文界面', () => setEnabled(!enabled));
+    add(descEnabled ? '简介双语翻译：已开启（点击关闭）' : '简介双语翻译：已关闭（点击开启）', () => setDescEnabled(!descEnabled));
+    add(descEngine === 'llm' ? '简介引擎：大模型 API（点击切换为免费接口）' : '简介引擎：免费接口（点击切换为大模型）', switchDescEngine);
+    add('设置大模型 API（Base URL / Model / Key）', promptDescLlmConfig);
+  }
+
+  // 恢复上次记忆状态（默认关闭）
+  if (descEnabled) setDescEnabled(true);
 
   const textRecords = new Map();
   const attrRecords = new Map();
@@ -1291,13 +2000,7 @@
     attributeFilter: ['placeholder', 'aria-label', 'title', 'alt', 'value', 'lang'],
   });
 
-  if (typeof GM_registerMenuCommand === 'function') {
-    try {
-      GM_registerMenuCommand('切换 Trendshift 中文 / 英文界面', () => setEnabled(!enabled));
-    } catch (_) {
-      // 不支持菜单命令时仍默认可用
-    }
-  }
+  registerAllMenus();
 
   if (enabled) {
     if (document.documentElement) {
