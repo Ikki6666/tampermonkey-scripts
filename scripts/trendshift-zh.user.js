@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trendshift 中文翻译
 // @namespace    https://trendshift.io/
-// @version      1.1.1
+// @version      1.1.2
 // @description  将 Trendshift 常用功能界面翻译为中文，支持可选的项目简介双语翻译（保留仓库名、原文与用户内容）。
 // @match        https://trendshift.io/*
 // @homepageURL  https://github.com/Ikki6666/tampermonkey-scripts
@@ -1211,29 +1211,41 @@
     return descDbPromise;
   }
 
+  let descCacheReadyPromise = null;
+  function descWarmCache() {
+    if (descCacheReadyPromise) return descCacheReadyPromise;
+    descCacheReadyPromise = descOpenDb().then((db) => new Promise((resolve) => {
+      try {
+        const tx = db.transaction('kv', 'readonly');
+        const req = tx.objectStore('kv').openCursor();
+        req.onsuccess = () => {
+          const cursor = req.result;
+          if (!cursor || descMemCache.size >= 5000) return;
+          if (typeof cursor.value === 'string' && cursor.value) {
+            descMemCache.set(String(cursor.key), cursor.value);
+          }
+          cursor.continue();
+        };
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(true);
+        tx.onabort = () => resolve(true);
+      } catch (_) {
+        resolve(true);
+      }
+    })).catch(() => true);
+    return descCacheReadyPromise;
+  }
+
   function descCacheGet(key) {
     if (descMemCache.has(key)) return Promise.resolve(descMemCache.get(key));
-    return descOpenDb().then((db) => new Promise((resolve, reject) => {
-      try {
-        const req = db.transaction('kv', 'readonly').objectStore('kv').get(key);
-        req.onsuccess = () => resolve(typeof req.result === 'string' ? req.result : null);
-        req.onerror = () => reject(req.error || new Error('idb get failed'));
-      } catch (e) {
-        reject(e);
-      }
-    })).then((val) => {
-      if (typeof val === 'string' && val) {
-        if (descMemCache.size >= 3000) descMemCache.delete(descMemCache.keys().next().value);
-        descMemCache.set(key, val);
-        return val;
-      }
-      return null;
-    }).catch(() => null);
+    return descWarmCache()
+      .then(() => (descMemCache.has(key) ? descMemCache.get(key) : null))
+      .catch(() => null);
   }
 
   function descCachePut(key, val) {
     if (!val) return;
-    if (descMemCache.size >= 3000) descMemCache.delete(descMemCache.keys().next().value);
+    if (descMemCache.size >= 5000) descMemCache.delete(descMemCache.keys().next().value);
     descMemCache.set(key, val);
     descOpenDb().then((db) => new Promise((resolve, reject) => {
       try {
@@ -1408,7 +1420,7 @@
         descLlmTimer = setTimeout(() => {
           descLlmTimer = null;
           flushLlmQueue();
-        }, 90);
+        }, 120);
       }
     });
   }
