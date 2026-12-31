@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trendshift 中文翻译
 // @namespace    https://trendshift.io/
-// @version      1.1.3
+// @version      1.1.4
 // @description  将 Trendshift 常用功能界面翻译为中文，支持可选的项目简介双语翻译（保留仓库名、原文与用户内容）。
 // @match        https://trendshift.io/*
 // @homepageURL  https://github.com/Ikki6666/tampermonkey-scripts
@@ -1193,6 +1193,7 @@
 
   // IndexedDB 译文缓存 + 内存热缓存（避开 GM_setValue 单键容量限制）
   const descMemCache = new Map();
+  let descCacheGen = 0;
   let descDbPromise = null;
   function descOpenDb() {
     if (descDbPromise) return descDbPromise;
@@ -1481,18 +1482,51 @@
     const tag = mode === 'llm' ? ('llm:' + model + (thinkOn ? ':think' : ':nothink')) : 'gtx';
     const cacheKey = tag + ':' + hashDesc(source);
     if (descInflight.has(cacheKey)) return descInflight.get(cacheKey);
+    const gen = descCacheGen;
     const base = descCacheGet(cacheKey).then((cached) => {
       if (cached) return cached;
       return mode === 'llm' ? scheduleLlmText(source, thinkOn) : scheduleGtxText(source);
     }).then((text) => {
-      if (text) descCachePut(cacheKey, text);
+      if (text && gen === descCacheGen) descCachePut(cacheKey, text);
       return text;
     });
     const wrapped = base.finally(() => {
-      descInflight.delete(cacheKey);
+      if (descInflight.get(cacheKey) === wrapped) descInflight.delete(cacheKey);
     });
     descInflight.set(cacheKey, wrapped);
     return wrapped;
+  }
+
+  async function clearDescCache() {
+    descCacheGen += 1;
+    descMemCache.clear();
+    descInflight.clear();
+    if (descEnabled) {
+      resetLoadedDescEntries();
+    } else {
+      for (const entry of descEntries.values()) entry.reqSeq = (entry.reqSeq || 0) + 1;
+    }
+    try {
+      const db = await descOpenDb();
+      await new Promise((resolve) => {
+        try {
+          const tx = db.transaction('kv', 'readwrite');
+          tx.objectStore('kv').clear();
+          tx.oncomplete = () => resolve(true);
+          tx.onerror = () => resolve(false);
+          tx.onabort = () => resolve(false);
+        } catch (_) {
+          resolve(false);
+        }
+      });
+    } catch (_) {
+      // IndexedDB 不可用时内存缓存已清空
+    }
+    descCacheReadyPromise = Promise.resolve(true);
+    showDescNotice(descEnabled
+      ? '简介译文缓存已清空，正按当前配置重翻可见简介（配置与 Key 已保留）'
+      : '简介译文缓存已清空（API 配置与 Key 已保留）');
+    return true;
   }
 
   let noticeEl = null;
@@ -1814,6 +1848,7 @@
     add(descEngine === 'llm' ? '简介引擎：大模型 API（点击切换为免费接口）' : '简介引擎：免费接口（点击切换为大模型）', switchDescEngine);
     add(descThinking ? '思考模式：已开启（点击关闭）' : '思考模式：已关闭（点击开启）', switchDescThinking);
     add('设置大模型 API（Base URL / Model / Key）', promptDescLlmConfig);
+    add('清空简介译文缓存（保留配置）', () => { clearDescCache(); });
   }
 
   // 恢复上次记忆状态（默认关闭）
