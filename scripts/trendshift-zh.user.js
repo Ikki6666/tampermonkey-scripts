@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trendshift 中文翻译
 // @namespace    https://trendshift.io/
-// @version      1.0.0
+// @version      1.0.1
 // @description  将 Trendshift 常用功能界面翻译为中文（导航、榜单、搜索、筛选、弹窗、图表、话题、登录、Signal 等），保留仓库名、项目简介与用户内容原文。
 // @match        https://trendshift.io/*
 // @homepageURL  https://github.com/Ikki6666/tampermonkey-scripts
@@ -1246,7 +1246,7 @@
     const root = document.documentElement;
     if (!root) return;
     if (savedLang === null) savedLang = root.getAttribute('lang');
-    root.setAttribute('lang', 'zh-CN');
+    if (root.getAttribute('lang') !== 'zh-CN') root.setAttribute('lang', 'zh-CN');
   }
 
   function setEnabled(next) {
@@ -1268,6 +1268,10 @@
       if (m.type === 'characterData') {
         if (m.target) pendingRoots.add(m.target);
       } else if (m.type === 'attributes') {
+        if (m.target === document.documentElement && m.attributeName === 'lang') {
+          if (enabled) applyLangZh();
+          continue;
+        }
         if (m.target) pendingAttrEls.add(m.target);
       } else if (m.type === 'childList' && m.addedNodes) {
         for (let j = 0; j < m.addedNodes.length; j++) {
@@ -1284,7 +1288,7 @@
     childList: true,
     characterData: true,
     attributes: true,
-    attributeFilter: ['placeholder', 'aria-label', 'title', 'alt', 'value'],
+    attributeFilter: ['placeholder', 'aria-label', 'title', 'alt', 'value', 'lang'],
   });
 
   if (typeof GM_registerMenuCommand === 'function') {
