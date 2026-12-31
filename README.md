@@ -46,10 +46,13 @@
 ```text
 scripts/
   trendshift-zh.user.js
+tests/
+  test-userscript.mjs
 README.md
 ```
 
 - 所有用户脚本直接放在 `scripts/` 下，命名统一为小写短横线格式：`<插件名>.user.js`。
+- 单元测试放在 `tests/` 下，只依赖 Node 内置模块（无需联网或 API Key），运行：`node tests/test-userscript.mjs`。
 - 新增或修改脚本后，同步更新本 README 的插件列表与安装链接。
 - 每次修改已发布脚本时递增文件头的 `@version`（遵循语义化版本，如 `1.0.0` → `1.0.1`），否则已安装用户不会收到自动更新。
 - 每个脚本只声明必要的 `@match` 域名与 `@grant` 权限，不依赖外部库；联网能力（如可选的简介翻译）必须在 README 中说明用途与数据流向，避免使用 `@connect *` 过度授权。
