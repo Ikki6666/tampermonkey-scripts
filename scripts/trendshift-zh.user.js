@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Trendshift 中文翻译
 // @namespace    https://trendshift.io/
-// @version      1.1.0
+// @version      1.1.1
 // @description  将 Trendshift 常用功能界面翻译为中文，支持可选的项目简介双语翻译（保留仓库名、原文与用户内容）。
 // @match        https://trendshift.io/*
 // @homepageURL  https://github.com/Ikki6666/tampermonkey-scripts
@@ -13,7 +13,6 @@
 // @grant        GM_registerMenuCommand
 // @grant        GM_unregisterMenuCommand
 // @grant        GM_xmlhttpRequest
-// @connect      translate.googleapis.com
 // @noframes
 // ==/UserScript==
 
@@ -1132,6 +1131,58 @@
     return u;
   }
 
+  function descCleanErrorText(raw) {
+    return String(raw || '')
+      .replace(/(Bearer\s+)[A-Za-z0-9._-]+/gi, '$1***')
+      .replace(/sk-[A-Za-z0-9_-]{4,}/g, 'sk-***')
+      .replace(/[A-Za-z0-9_-]{32,}/g, '[token]')
+      .slice(0, 300);
+  }
+
+  function descFormatHttpError(status, responseText) {
+    let detail = '';
+    try {
+      const data = JSON.parse(responseText || '');
+      if (data && typeof data === 'object') {
+        const msg = (data.error && (data.error.message || data.error.msg)) || data.message || data.msg || '';
+        if (typeof msg === 'string') detail = msg;
+      }
+    } catch (_) {
+      // 非 JSON 响应取纯文本片段
+      detail = String(responseText || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+    }
+    const clean = descCleanErrorText(detail).trim();
+    return 'HTTP ' + status + (clean ? ': ' + clean : '');
+  }
+
+  function descExtractTransportError(e) {
+    if (!e) return 'network error';
+    if (typeof e === 'string') return descCleanErrorText(e);
+    const candidate = e.exception || e.error || e.message || e.statusText || (e.response && (e.response.statusText || e.response.error)) || '';
+    return descCleanErrorText(candidate || 'network error');
+  }
+
+  function formatDescErrorInfo(message) {
+    const detail = descCleanErrorText(message || 'unknown error');
+    let short = '翻译失败（点击重试）';
+    if (/not a part of the @connect list|Blocked by @connect|Refused to connect|@connect/i.test(detail)) {
+      short = '跨域权限未允许，请在油猴授权后点击重试';
+    } else if (/HTTP 401|HTTP 403/.test(detail)) {
+      short = (detail.match(/HTTP 40[13]/) || ['HTTP 401'])[0] + ' 鉴权失败（点击重试）';
+    } else if (/HTTP 404/.test(detail)) {
+      short = 'HTTP 404 接口路径不存在（点击重试）';
+    } else if (/HTTP 429/.test(detail)) {
+      short = 'HTTP 429 请求限流（点击重试）';
+    } else if (/HTTP 5\d\d/.test(detail)) {
+      short = (detail.match(/HTTP 5\d\d/) || ['HTTP 500'])[0] + ' 网关错误（点击重试）';
+    } else if (/timeout|timed out|超时/i.test(detail)) {
+      short = '请求超时（点击重试）';
+    } else if (/Failed to fetch|network error/i.test(detail)) {
+      short = '网络连接/CORS 失败（点击重试）';
+    }
+    return { short, detail };
+  }
+
   // IndexedDB 译文缓存 + 内存热缓存（避开 GM_setValue 单键容量限制）
   const descMemCache = new Map();
   let descDbPromise = null;
@@ -1242,7 +1293,7 @@
             data: opts.data,
             timeout: opts.timeout || 20000,
             onload: (r) => finish(resolve, { status: r.status, text: r.responseText || '' }),
-            onerror: () => finish(reject, new Error('network error')),
+          onerror: (e) => finish(reject, new Error(descExtractTransportError(e))),
             ontimeout: () => finish(reject, new Error('request timeout')),
           });
         } catch (e) {
@@ -1272,11 +1323,15 @@
       try {
         const url = 'https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=zh-CN&dt=t&q=' + encodeURIComponent(text);
         const r = await descHttp({ method: 'GET', url, timeout: 15000 });
-        if (r.status < 200 || r.status >= 300) throw new Error('HTTP ' + r.status);
+        if (r.status < 200 || r.status >= 300) {
+          const httpErr = new Error(descFormatHttpError(r.status, r.text));
+          if (r.status !== 429 && r.status < 500) httpErr.noRetry = true;
+          throw httpErr;
+        }
         return parseGoogleGtx(r.text);
       } catch (e) {
         lastErr = e;
-        if (e && e.message === 'aborted') throw e;
+        if (e && (e.message === 'aborted' || e.noRetry)) throw e;
         if (attempt < 2) await new Promise((res) => setTimeout(res, 1200 * (attempt + 1)));
       }
     }
@@ -1306,7 +1361,7 @@
       headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + apiKey },
       data: body,
     });
-    if (r.status < 200 || r.status >= 300) throw new Error('HTTP ' + r.status);
+    if (r.status < 200 || r.status >= 300) throw new Error(descFormatHttpError(r.status, r.text));
     const data = JSON.parse(r.text);
     const content = data && data.choices && data.choices[0] && data.choices[0].message
       ? data.choices[0].message.content
@@ -1491,10 +1546,14 @@
     }
   }
 
-  function setDescEntryStatus(entry, status, text) {
+  function setDescEntryStatus(entry, status, text, detail) {
     entry.status = status;
     ensureEntryDiv(entry);
-    if (entry.div) entry.div.setAttribute('data-status', status);
+    if (entry.div) {
+      entry.div.setAttribute('data-status', status);
+      if (status === 'error' && detail) entry.div.setAttribute('title', '点击重试。失败原因：' + detail);
+      else entry.div.removeAttribute('title');
+    }
     if (entry.textNode) entry.textNode.nodeValue = status === 'loading' ? '翻译中…' : String(text || '');
   }
 
@@ -1515,10 +1574,10 @@
       setDescEntryStatus(entry, 'done', text);
     }).catch((err) => {
       if (!descEnabled || !entry.p.isConnected || seq !== entry.reqSeq) return;
-      const msg = err && err.message === 'LLM_NOT_CONFIGURED'
-        ? '未配置大模型 API，请到油猴菜单设置'
-        : '翻译失败，点击重试';
-      setDescEntryStatus(entry, 'error', msg);
+      const info = err && err.message === 'LLM_NOT_CONFIGURED'
+        ? { short: '未配置大模型 API，请到油猴菜单设置（点击重试）', detail: 'LLM Base URL 或 API Key 为空' }
+        : formatDescErrorInfo(err && err.message ? err.message : String(err));
+      setDescEntryStatus(entry, 'error', info.short, info.detail);
     });
   }
 
